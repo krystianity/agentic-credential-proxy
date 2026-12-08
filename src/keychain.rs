@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use security_framework::passwords::{generic_password, PasswordOptions};
+use security_framework::passwords::{generic_password, set_generic_password, PasswordOptions};
 
 use crate::secret::Secret;
 
@@ -30,4 +30,12 @@ pub async fn read(service: &str, account: &str) -> Result<Secret> {
     })
     .await
     .context("keychain read task failed")?
+}
+
+/// Creates the item, or replaces the password of an existing one in place, so
+/// its access list (which binaries may read it without a prompt) is kept.
+pub fn write(service: &str, account: &str, value: &str) -> Result<()> {
+    set_generic_password(service, account, value.as_bytes()).with_context(|| {
+        format!("writing keychain item for service {service:?} account {account:?}")
+    })
 }

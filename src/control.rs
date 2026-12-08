@@ -1,10 +1,13 @@
-//! The local control channel the menu bar app talks to: pause, resume, and a
-//! few per-target counters.
+//! The local control channel the menu bar app talks to: pause, resume, a few
+//! per-target counters, and with a YubiKey configured its state and an unlock.
 //!
 //! A Unix socket rather than a route, on purpose. Anything served on the bind
 //! address is reachable by the agent, and the agent must not be able to unpause
 //! the proxy it is being paused from. The socket is not on any network, only
-//! answers processes running as the same user, and speaks three words.
+//! answers processes running as the same user, and speaks four words.
+//!
+//! `unlock` only starts a decrypt on the YubiKey. What lets it succeed is a
+//! person touching the YubiKey, so the socket can ask but never open anything.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
@@ -18,6 +21,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::proxy::AppState;
+use crate::yubikey::{Lock, LockState};
 
 #[derive(Default)]
 struct Counts {
@@ -152,11 +156,14 @@ pub fn spawn(state: Arc<AppState>) {
                         let bind = state.config.bind.to_string();
                         // A client that connects and says nothing does not get
                         // to hold a task and a descriptor open forever.
-                        let _ = tokio::time::timeout(
+                        let unlock = tokio::time::timeout(
                             Duration::from_secs(2),
-                            handle(&state.control, &bind, stream),
+                            handle(&state.control, &bind, state.lock.as_ref(), stream),
                         )
                         .await;
+                        if matches!(unlock, Ok(Ok(true))) {
+                            state.unlock_in_background();
+                        }
                     });
                 }
                 Err(e) => {
@@ -198,34 +205,57 @@ fn bind(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
-/// One line in, one JSON line out, then close.
-async fn handle(control: &Control, bind: &str, mut stream: UnixStream) -> std::io::Result<()> {
+fn status(control: &Control, bind: &str, lock: Option<&Lock>) -> serde_json::Value {
+    let mut s = control.status(bind);
+    if let Some(lock) = lock {
+        s["yubikey"] = lock.status();
+    }
+    s
+}
+
+/// One line in, one JSON line out, then close. Returns whether an unlock was
+/// asked for, which the caller starts once the reply is out.
+async fn handle(
+    control: &Control,
+    bind: &str,
+    lock: Option<&Lock>,
+    mut stream: UnixStream,
+) -> std::io::Result<bool> {
     // Same user only. The socket is 0600 inside a 0700 directory as well, but
     // the kernel's word on who is connecting does not depend on getting
     // permissions right.
     if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } {
-        return Ok(());
+        return Ok(false);
     }
 
     let (read, mut write) = stream.split();
     let mut line = String::new();
     BufReader::new(read.take(64)).read_line(&mut line).await?;
 
+    let mut unlock = false;
     let reply = match line.trim() {
-        "status" => control.status(bind),
+        "status" => status(control, bind, lock),
         "pause" => {
             control.set_paused(true);
-            control.status(bind)
+            status(control, bind, lock)
         }
         "resume" => {
             control.set_paused(false);
-            control.status(bind)
+            status(control, bind, lock)
         }
-        _ => serde_json::json!({ "error": "expected status, pause or resume" }),
+        "unlock" => match lock {
+            None => serde_json::json!({ "error": "this proxy has no [yubikey] section" }),
+            Some(l) => {
+                unlock = l.state() == LockState::Locked;
+                status(control, bind, lock)
+            }
+        },
+        _ => serde_json::json!({ "error": "expected status, pause, resume or unlock" }),
     };
 
     write.write_all(format!("{reply}\n").as_bytes()).await?;
-    write.shutdown().await
+    write.shutdown().await?;
+    Ok(unlock)
 }
 
 #[cfg(test)]
@@ -269,12 +299,35 @@ mod tests {
     }
 
     async fn ask(control: &Control, command: &str) -> serde_json::Value {
+        ask_with(control, None, command).await.0
+    }
+
+    async fn ask_with(control: &Control, lock: Option<&Lock>, command: &str) -> (serde_json::Value, bool) {
         let (mut client, server) = UnixStream::pair().unwrap();
         client.write_all(format!("{command}\n").as_bytes()).await.unwrap();
-        handle(control, "127.0.0.1:1", server).await.unwrap();
+        let unlock = handle(control, "127.0.0.1:1", lock, server).await.unwrap();
         let mut reply = String::new();
         client.read_to_string(&mut reply).await.unwrap();
-        serde_json::from_str(&reply).unwrap()
+        (serde_json::from_str(&reply).unwrap(), unlock)
+    }
+
+    #[tokio::test]
+    async fn unlock_is_only_asked_for_while_locked() {
+        let control = Control::new(["pixellab"]);
+        let (reply, unlock) = ask_with(&control, None, "unlock").await;
+        assert!(reply["error"].is_string() && !unlock, "no YubiKey, no unlock");
+        assert!(reply.get("yubikey").is_none());
+
+        let lock = Lock::new(vec![1; 20]);
+        let (reply, unlock) = ask_with(&control, Some(&lock), "unlock").await;
+        assert!(unlock);
+        assert_eq!(reply["yubikey"]["state"], "locked");
+
+        lock.unlocked();
+        let (reply, unlock) = ask_with(&control, Some(&lock), "unlock").await;
+        assert!(!unlock, "already unlocked: no touch to ask for");
+        assert_eq!(reply["yubikey"]["state"], "unlocked");
+        assert_eq!(ask_with(&control, Some(&lock), "status").await.0["yubikey"]["state"], "unlocked");
     }
 
     #[tokio::test]

@@ -27,6 +27,12 @@ if [ ! -x "$MENUBAR_BIN" ] || [ "${1:-}" = "--rebuild" ]; then
 fi
 [ "${1:-}" = "--rebuild" ] && shift
 
+# One-off YubiKey commands run here in the terminal, without the menu bar.
+case "${1:-}" in
+    yubikey-keys|seal|seal-all)
+        exec "$BIN" --config ~/.config/agentic-credential-proxy/config.toml "$@" ;;
+esac
+
 # The menu bar app lives and dies with the proxy, so restarts never stack icons.
 "$MENUBAR_BIN" &
 MENUBAR_PID=$!

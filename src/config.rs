@@ -27,6 +27,16 @@ struct RawConfig {
 
     /// Absent means the file share is off; there is no default directory.
     files: Option<RawFiles>,
+
+    /// Absent means credentials are plain keychain items, as before.
+    yubikey: Option<RawYubiKey>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawYubiKey {
+    /// The hex SHA-1 of the PIV key's public key, as `yubikey-keys` prints it.
+    key_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,6 +127,17 @@ pub struct Config {
     /// `None` when the file share is absent from the config or switched off, so
     /// nothing downstream has to carry an "is it on" flag around.
     pub files: Option<FileShare>,
+
+    /// `Some` when every credential is sealed to a YubiKey and the proxy only
+    /// forwards while that YubiKey is plugged in.
+    pub yubikey: Option<YubiKeyGate>,
+}
+
+#[derive(Debug)]
+pub struct YubiKeyGate {
+    /// The SHA-1 of the PIV public key: what macOS files the key under, so it
+    /// is found directly and a different card is never used in its place.
+    pub key_id: Vec<u8>,
 }
 
 #[derive(Debug)]
@@ -432,6 +453,22 @@ impl Config {
             _ => None,
         };
 
+        let yubikey = match raw.yubikey {
+            Some(y) => {
+                let key_id = crate::yubikey::unhex(y.key_id.trim())
+                    .filter(|id| id.len() == 20)
+                    .with_context(|| {
+                        format!(
+                            "[yubikey] key_id {:?} must be 40 hex characters, as \
+                             `agentic-credential-proxy yubikey-keys` prints it",
+                            y.key_id
+                        )
+                    })?;
+                Some(YubiKeyGate { key_id })
+            }
+            None => None,
+        };
+
         Ok(Config {
             bind,
             keychain_service: raw.keychain_service,
@@ -439,6 +476,7 @@ impl Config {
             max_request_body_bytes: raw.max_request_body_bytes,
             providers,
             files,
+            yubikey,
         })
     }
 }
@@ -797,6 +835,25 @@ deny_paths = ["v1/user*", "v1/history*", "*api-keys*"]
         assert!(with_files("[files]\ndir = \"/tmp/drop\"\nwritable = true").is_err());
         // dir is not optional: a [files] table with nothing in it is a mistake.
         assert!(with_files("[files]").is_err());
+    }
+
+    #[test]
+    fn the_yubikey_gate_is_off_unless_configured() {
+        assert!(Config::parse(MINIMAL).unwrap().yubikey.is_none());
+
+        let id = "594a1126a4a8b374331226ef43aa00bb11cc22dd";
+        let cfg = Config::parse(&format!("{MINIMAL}\n[yubikey]\nkey_id = \"{id}\"\n")).unwrap();
+        assert_eq!(crate::yubikey::hex(&cfg.yubikey.unwrap().key_id), id);
+    }
+
+    #[test]
+    fn a_yubikey_key_id_must_be_a_sha1_in_hex() {
+        for bad in ["", "abc", "594a1126a4a8b374331226ef43aa00bb11cc22", "zz4a1126a4a8b374331226ef43aa00bb11cc22dd"] {
+            let toml = format!("{MINIMAL}\n[yubikey]\nkey_id = \"{bad}\"\n");
+            assert!(Config::parse(&toml).is_err(), "{bad:?} was accepted");
+        }
+        let unknown = format!("{MINIMAL}\n[yubikey]\nkey_id = \"{}\"\nslot = \"9d\"\n", "a".repeat(40));
+        assert!(Config::parse(&unknown).is_err());
     }
 
     #[test]
