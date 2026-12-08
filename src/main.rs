@@ -3,13 +3,15 @@ mod control;
 mod files;
 mod keychain;
 mod proxy;
+mod seal;
 mod secret;
+mod yubikey;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 use crate::config::Config;
@@ -30,6 +32,22 @@ struct Args {
     /// Validate the config and the keychain items, then exit without binding.
     #[arg(long)]
     check: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// List the YubiKey PIV keys macOS can see, with the key_id for [yubikey].
+    YubikeyKeys,
+    /// Ask for one provider's API key (input hidden) and store it sealed to the YubiKey.
+    Seal {
+        /// The provider's name in the config.
+        provider: String,
+    },
+    /// Seal every keychain item of this config that is still plaintext, in place.
+    SealAll,
 }
 
 #[tokio::main]
@@ -42,9 +60,19 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    if let Some(Command::YubikeyKeys) = args.command {
+        return seal::list_keys();
+    }
+
     let config_path = resolve_config_path(args.config)?;
     tracing::info!(path = %config_path.display(), "using config");
     let config = Config::load(&config_path, EMBEDDED_CONFIGS)?;
+
+    match &args.command {
+        Some(Command::Seal { provider }) => return seal::seal_one(&config, provider).await,
+        Some(Command::SealAll) => return seal::seal_all(&config).await,
+        Some(Command::YubikeyKeys) | None => {}
+    }
     let bind = config.bind;
     for p in config.providers.values() {
         tracing::info!(provider = %p.name, upstream = %p.base_url, "provider");
@@ -74,6 +102,7 @@ async fn main() -> Result<()> {
 
     spawn_reload_task(Arc::clone(&state));
     control::spawn(Arc::clone(&state));
+    proxy::spawn_yubikey_watcher(Arc::clone(&state));
 
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
@@ -115,6 +144,7 @@ fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
 
 /// SIGHUP re-reads the keychain, so rotating an API key takes effect without a
 /// restart. Config changes still need one -- the bind address is fixed at listen.
+/// With a YubiKey it also opens the credentials again, so it doubles as unlock.
 fn spawn_reload_task(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut hup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {

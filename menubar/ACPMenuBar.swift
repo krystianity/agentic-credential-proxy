@@ -1,11 +1,13 @@
-// Menu bar companion for agentic-credential-proxy: per-target counters, and a
-// switch to pause and resume forwarding, for every running instance.
+// Menu bar companion for agentic-credential-proxy: per-target counters, a
+// switch to pause and resume forwarding, and the YubiKey lock where one is
+// configured, for every running instance.
 //
 //   swiftc -O menubar/ACPMenuBar.swift -o acp_menubar_bin && ./acp_menubar_bin &
 //
 // It holds no credentials and opens no network port. Everything goes through
 // the proxies' control sockets, which only answer processes running as the same
-// user and only understand "status", "pause" and "resume".
+// user and only understand "status", "pause", "resume" and "unlock". An unlock
+// only starts a decrypt; it still takes a touch on the YubiKey to succeed.
 
 import AppKit
 
@@ -16,6 +18,14 @@ struct Target: Decodable {
     let last_unix: UInt64?
 }
 
+struct YubiKey: Decodable {
+    /// "locked", "unlocking" or "unlocked".
+    let state: String
+    let present: Bool
+    let detail: String
+    let since_unix: UInt64
+}
+
 struct Status: Decodable {
     let paused: Bool
     let bind: String
@@ -24,6 +34,10 @@ struct Status: Decodable {
     /// resume. Optional so an older proxy still shows up instead of as down.
     let idle_s: UInt64?
     let targets: [Target]
+    /// Only there when the instance has a [yubikey] section.
+    let yubikey: YubiKey?
+
+    var locked: Bool { yubikey.map { $0.state != "unlocked" } ?? false }
 }
 
 struct Instance {
@@ -126,12 +140,14 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
 
         let pausedCount = instances.filter { $0.status.paused }.count
+        let lockedCount = instances.filter { !$0.status.paused && $0.status.locked }.count
         let (symbol, label) =
-            switch (instances.count, pausedCount) {
-            case (0, _): ("exclamationmark.triangle", "proxy not running")
-            case let (n, p) where p == n: ("pause.circle.fill", "proxy paused")
-            case (_, 0): ("key.fill", "proxy forwarding")
-            case (let n, let p): ("key.fill", "\(p) of \(n) instances paused")
+            switch (instances.count, pausedCount, lockedCount) {
+            case (0, _, _): ("exclamationmark.triangle", "proxy not running")
+            case let (n, p, _) where p == n: ("pause.circle.fill", "proxy paused")
+            case let (n, p, l) where p + l == n: ("lock.fill", "proxy locked, YubiKey needed")
+            case (_, 0, 0): ("key.fill", "proxy forwarding")
+            case let (n, p, l): ("key.fill", "\(p + l) of \(n) instances paused or locked")
             }
         let image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
         image?.isTemplate = true
@@ -152,8 +168,24 @@ final class MenuBar: NSObject, NSMenuDelegate {
         for (i, inst) in instances.enumerated() {
             let s = inst.status
             if i > 0 { menu.addItem(.separator()) }
-            menu.addItem(info(s.paused ? "⏸ Paused — \(s.bind)" : "● Forwarding on \(s.bind)"))
+            menu.addItem(info(
+                s.paused ? "⏸ Paused — \(s.bind)"
+                    : s.locked ? "🔒 Locked — \(s.bind)" : "● Forwarding on \(s.bind)"))
             menu.addItem(info("up \(ago(s.uptime_s))" + (s.idle_s.map { " · idle \(ago($0))" } ?? "")))
+            if let y = s.yubikey {
+                menu.addItem(info(yubiKeyLine(y, now: now)))
+                if !y.detail.isEmpty && y.state == "locked" && y.present {
+                    menu.addItem(info("    " + shorten(y.detail, to: 70)))
+                }
+                if y.state == "locked" {
+                    let unlock = menu.addItem(
+                        withTitle: y.present ? "Unlock with YubiKey…" : "Unlock with YubiKey (plug it in first)",
+                        action: #selector(unlock(_:)), keyEquivalent: "")
+                    unlock.target = self
+                    unlock.representedObject = inst.socket
+                    unlock.isEnabled = y.present
+                }
+            }
             for t in s.targets {
                 let last = t.last_unix.map { "\(ago(now.saturatingSub($0))) ago" } ?? "never"
                 menu.addItem(info("    \(t.name)   \(t.allowed) ok · \(t.denied) denied · \(last)"))
@@ -175,6 +207,20 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.addItem(withTitle: "Quit", action: #selector(quit), keyEquivalent: "q").target = self
     }
 
+    func yubiKeyLine(_ y: YubiKey, now: UInt64) -> String {
+        let since = ago(now.saturatingSub(y.since_unix))
+        switch (y.state, y.present) {
+        case ("unlocked", _): return "🔑 YubiKey present · unlocked for \(since)"
+        case ("unlocking", _): return "🔑 YubiKey unlocking · touch it now"
+        case (_, false): return "🔑 YubiKey removed · locked for \(since)"
+        default: return "🔑 YubiKey present · locked for \(since)"
+        }
+    }
+
+    func shorten(_ text: String, to limit: Int) -> String {
+        text.count <= limit ? text : String(text.prefix(limit - 1)) + "…"
+    }
+
     /// Enabled but without an action: a disabled item is drawn greyed out,
     /// which makes the numbers hard to read. Clicking one just closes the menu.
     func info(_ title: String) -> NSMenuItem {
@@ -186,6 +232,18 @@ final class MenuBar: NSObject, NSMenuDelegate {
         let paused = instances.first { $0.socket == socket }?.status.paused == true
         _ = send(paused ? "resume" : "pause", to: socket)
         refresh()
+    }
+
+    /// The decrypt needs a PIN dialog and a touch, so the outcome shows up
+    /// later: look again shortly, and after the YubiKey's 15 second touch window.
+    @objc func unlock(_ sender: NSMenuItem) {
+        guard let socket = sender.representedObject as? String else { return }
+        _ = send("unlock", to: socket)
+        for delay in [2.0, 20.0] {
+            Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+        }
     }
 
     /// Turning it on while already idle past the limit pauses straight away,

@@ -10,6 +10,8 @@ wants, and streams the request to `https://api.elevenlabs.io/v1/text-to-speech/.
 Bodies are never parsed, so any API works; a new provider is a few lines of TOML.
 An optional [one-way file drop](#the-file-drop) lets the agent take files off
 this Mac, and a [menu bar app](#the-menu-bar) shows counters and can pause it all.
+With an optional [YubiKey](#the-yubikey), the keychain only holds keys sealed to
+it, and the proxy only forwards while it is plugged in.
 
 > **Tip:** open this repo in [Claude Code](https://claude.com/claude-code) and ask
 > it to set the proxy up for you. It can walk you through the config, keychain
@@ -91,7 +93,8 @@ output names each one (`embedding ...`). The prompt after a rebuild you started
 is expected, so read that list before approving it. A local agent can still
 spend your credits, stop the proxy, flip the pause switch, and raise prompts
 you might approve by mistake. Running it as a separate macOS user puts it
-outside all of that.
+outside all of that. With a [YubiKey](#the-yubikey), a keychain prompt approved
+by mistake hands out only sealed values.
 
 ### X-ACP-Provider
 
@@ -163,6 +166,31 @@ Tailnet mode only. Grant only the agent machine access to the port:
 
 Without it, a default-open tailnet lets *every* device you own reach the proxy.
 
+### The YubiKey
+
+Optional; needs a YubiKey with PIV, such as a YubiKey 5. Each keychain item then
+holds the API key sealed to a P-256 key in a PIV slot of the YubiKey (ECIES with
+AES-GCM, through macOS's built-in PIV support), never the key itself.
+
+- **A keychain read approved by mistake yields nothing usable.** Opening a
+  sealed item takes the YubiKey, its PIN, and a touch.
+- **Pull the YubiKey out and the proxy locks** within 5 seconds: the opened keys
+  are dropped, and every proxied and file-drop request is `503 deny-locked`
+  until it is back; discovery and `/healthz` still answer. Plug it back in and
+  the proxy asks once for the PIN and a touch. Miss that, and unlock from the
+  [menu bar](#the-menu-bar) or with `kill -HUP`.
+- **A sealed value is bound to its keychain account**, so copying one item over
+  another does not send that key to the other provider's upstream.
+
+What it does not cover: while the YubiKey is plugged in and the proxy unlocked,
+the keys are in the proxy's memory, as without a YubiKey (the hardened runtime
+still keeps debuggers out). Dropped keys are wiped, but copies made into a
+request's headers on the way upstream are freed without that. The touch policy
+is `cached`, so one touch opens every key, and for 15 seconds after a touch any
+process can have the YubiKey decrypt without a touch of its own; with PIN policy
+`once` the PIN may already be verified too. Lose the YubiKey and the sealed
+items are useless: re-issue the API keys.
+
 ## Setup
 
 One keychain item per provider, named after it. No `-A`, so only this binary
@@ -206,6 +234,45 @@ only the configs you expect, and read every `base_url` in them: the config
 decides where each key goes, and no git check covers it. This does not stop
 something already running as your user, which can tamper with `~/.cargo`,
 `~/.gitconfig` or the toolchain on your `PATH`.
+
+### With a YubiKey
+
+Needs [`ykman`](https://developers.yubico.com/yubikey-manager/) (`brew install
+ykman`). PIV is separate from FIDO2, so a YubiKey that already holds FIDO2 SSH
+keys is fine. This uses slot 9d; SSH over PIV usually uses 9a.
+
+1. If the PIV PIN, PUK and management key are still the factory defaults
+   (`ykman piv info` warns about it), change them first:
+
+   ```sh
+   ykman piv access change-pin
+   ykman piv access change-puk
+   ykman piv access change-management-key --generate --protect
+   ```
+
+2. Create the key and a certificate for it; macOS only offers a PIV key whose
+   slot has one. Then unplug the YubiKey and plug it back in, because macOS only
+   looks for PIV keys when a card arrives.
+
+   ```sh
+   ykman piv keys generate --algorithm eccp256 --pin-policy once --touch-policy cached 9d /tmp/acp-9d.pem
+   ykman piv certificates generate --subject "CN=agentic-credential-proxy" --valid-days 3650 9d /tmp/acp-9d.pem
+   ```
+
+3. `./start.sh yubikey-keys` prints a `key_id = "..."` line. Put it under
+   `[yubikey]` in the config, then `./start.sh --rebuild`.
+
+4. Seal the keys. For an existing setup, `./start.sh seal-all` seals every item
+   that is still plaintext, in place. For a new provider, `./start.sh seal
+   <provider>` asks for its key (input hidden) and stores it sealed. Both open
+   the sealed values again on the YubiKey and compare them before writing
+   anything, so expect the PIN dialog and a touch.
+
+5. `./start.sh --check`, then `./start.sh`. Every start asks for a touch, and
+   for the PIN once per plug-in.
+
+To go back, remove `[yubikey]`, rebuild, and store the plain keys again with
+`security add-generic-password`.
 
 ### Adding a provider
 
@@ -263,14 +330,15 @@ in a credential of their own. Responses are never decompressed.
 **Rotate a key:** `security add-generic-password -s agentic-credential-proxy -a <name> -U -w`
 (prompts for the new key), run `--check` and approve
 the prompt, then `kill -HUP` the proxy to reload keys without a restart. Config
-changes need `./start.sh --rebuild`.
+changes need `./start.sh --rebuild`. With a YubiKey, use `./start.sh seal
+<provider>` instead, then `kill -HUP` and touch the YubiKey.
 
 **Audit log**, one line per request on stderr (header values are never logged,
 and secrets print as `<redacted>`):
 `allow`, `deny-provider`, `deny-mismatch`, `deny-path`, `deny-unlisted`,
 `deny-method`, `deny-traversal`, `deny-host`, `deny-credential`, `error`. From the file drop:
 `deny-name`, `deny-file`, `deny-busy`, `consumed`. From pausing: `deny-paused`,
-`paused`, `resumed`.
+`paused`, `resumed`. From the YubiKey: `deny-locked`, `locked`, `unlocked`.
 
 Run it from a terminal in your logged-in session. The keychain must be unlocked,
 and its prompts need somewhere to appear.
@@ -289,12 +357,17 @@ switches:
   across restarts. Only requests that were let through count as activity, and
   resuming restarts the clock.
 
+With a [YubiKey](#the-yubikey), each instance also gets a line saying whether
+the YubiKey is present and how long the proxy has been locked or unlocked, and
+an **Unlock with YubiKey…** item while it is locked. That only starts the
+decrypt; the YubiKey still has to be touched.
+
 It is a separate process so no GUI code lives in the binary that reads the
 keychain. It holds no credentials and opens no port. It talks to each instance
 over `~/.config/agentic-credential-proxy/control-<port>.sock`, a Unix socket
 that is unreachable from the network. The socket is `0600` in a `0700` directory, and the
-proxy also checks the caller's uid. The socket understands `status`, `pause` and
-`resume`:
+proxy also checks the caller's uid. The socket understands `status`, `pause`,
+`resume` and `unlock`:
 
 ```sh
 echo pause | nc -U ~/.config/agentic-credential-proxy/control-8788.sock

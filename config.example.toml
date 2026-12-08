@@ -38,6 +38,14 @@ bind = "100.101.102.103:8788"
 # dir = "~/acp-drop"
 # enabled = true
 
+# --- YubiKey (optional) ------------------------------------------------------
+# Every keychain item holds the API key sealed to a PIV key on a YubiKey, and
+# the proxy only forwards while that YubiKey is plugged in. Pull it out and the
+# opened keys are dropped within 5 seconds; plug it back in and touch it to go
+# on. `./start.sh yubikey-keys` prints the line to put here; see the README.
+# [yubikey]
+# key_id = "594a1126a4a8b374331226ef438ca9ff416f1fe8"
+
 # --- providers ---------------------------------------------------------------
 # Each becomes a path prefix: POST /<name>/<upstream path> is forwarded to
 # <base_url>/<upstream path> with `header` set to `header_value`, where

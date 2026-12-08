@@ -3,7 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode};
@@ -11,7 +11,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 
@@ -20,6 +20,7 @@ use crate::control::Control;
 use crate::files::{self, FileStore};
 use crate::keychain;
 use crate::secret::Secret;
+use crate::yubikey::{self, Lock, LockState};
 
 /// The caller must name the provider it believes it is calling, and it must
 /// agree with the path. Not a security control -- anything reaching the port can
@@ -50,6 +51,12 @@ pub struct AppState {
     /// The pause switch and per-target counters, driven from the menu bar over
     /// the local control socket; never from the bind address.
     pub control: Control,
+    /// `Some` when the config has a [yubikey] section: nothing is forwarded
+    /// unless this says unlocked.
+    pub lock: Option<Lock>,
+    /// One credential load at a time, so a SIGHUP, the watcher and the menu
+    /// bar cannot each start a decrypt and make the YubiKey blink three times.
+    reload_gate: Mutex<()>,
 }
 
 impl AppState {
@@ -95,12 +102,19 @@ impl AppState {
                 .chain(files.is_some().then_some("files")),
         );
 
+        let lock = config
+            .yubikey
+            .as_ref()
+            .map(|y| Lock::new(y.key_id.clone()));
+
         let state = Arc::new(AppState {
             config,
             client,
             creds: RwLock::new(HashMap::new()),
             files,
             control,
+            lock,
+            reload_gate: Mutex::new(()),
         });
         state.load_credentials().await?;
         Ok(state)
@@ -109,20 +123,130 @@ impl AppState {
     /// Reads every credential out of the keychain. Called once at startup so the
     /// ACL prompts land in the launching terminal rather than mid-request, and
     /// again on SIGHUP so a rotated key takes effect without a restart.
+    ///
+    /// With a YubiKey configured, every item must be sealed, and opening them
+    /// takes the YubiKey, its PIN if this session has not had it, and a touch.
     pub async fn load_credentials(&self) -> Result<()> {
+        let Ok(_gate) = self.reload_gate.try_lock() else {
+            bail!("a credential load is already running");
+        };
+        if let Some(lock) = &self.lock {
+            lock.begin_unlock();
+        }
+
+        let next = match self.read_credentials().await {
+            Ok(next) => next,
+            Err(e) => {
+                if let Some(lock) = &self.lock {
+                    lock.unlock_failed(&e);
+                }
+                return Err(e);
+            }
+        };
+
+        // Under the same write lock as `lock_now`, so a YubiKey pulled out
+        // while this was waiting on a touch cannot be overruled by it.
+        let mut creds = self.creds.write().await;
+        if let Some(lock) = &self.lock {
+            if lock.state() == LockState::Locked {
+                bail!("the YubiKey was removed while the credentials were being opened");
+            }
+            lock.unlocked();
+            tracing::warn!(target: "audit", decision = "unlocked", "credentials opened on the YubiKey");
+        }
+        *creds = next;
+        Ok(())
+    }
+
+    async fn read_credentials(&self) -> Result<HashMap<String, Secret>> {
         let service = &self.config.keychain_service;
-        let mut next = HashMap::new();
+        let mut read = Vec::new();
 
         for (name, provider) in &self.config.providers {
             let secret = keychain::read(service, &provider.keychain_account)
                 .await
                 .with_context(|| format!("reading the credential for provider {name:?}"))?;
-            next.insert(name.clone(), secret);
+            let sealed = yubikey::is_sealed(secret.expose());
+            match (&self.lock, sealed) {
+                (None, true) => bail!(
+                    "provider {name:?}: its keychain item is sealed to a YubiKey, \
+                     but this config has no [yubikey] section"
+                ),
+                (Some(_), false) => bail!(
+                    "provider {name:?}: its keychain item is not sealed to the \
+                     YubiKey; run ./start.sh seal-all"
+                ),
+                _ => {}
+            }
+            read.push((name.clone(), provider.keychain_account.clone(), secret));
         }
 
-        *self.creds.write().await = next;
-        Ok(())
+        let Some(lock) = &self.lock else {
+            return Ok(read.into_iter().map(|(name, _, secret)| (name, secret)).collect());
+        };
+        tracing::warn!("opening the credentials on the YubiKey: enter its PIN if asked, then touch it");
+        let key_id = lock.key_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let key = yubikey::find_key(&key_id)?;
+            read.into_iter()
+                .map(|(name, account, sealed)| {
+                    let secret = yubikey::unseal(&key, &account, sealed.expose())
+                        .with_context(|| format!("opening the credential for provider {name:?}"))?;
+                    Ok((name, secret))
+                })
+                .collect()
+        })
+        .await
+        .context("YubiKey task failed")?
     }
+
+    /// Drops every opened credential and stops forwarding until the YubiKey
+    /// is back. Dropping a `Secret` wipes it.
+    pub async fn lock_now(&self, reason: &str) {
+        let Some(lock) = &self.lock else { return };
+        let mut creds = self.creds.write().await;
+        creds.clear();
+        lock.locked(reason);
+        tracing::warn!(target: "audit", decision = "locked", reason, "credentials dropped");
+    }
+
+    /// For the menu bar and the watcher: the decrypt waits on a touch for up
+    /// to 15 seconds, far longer than anyone should wait for a reply.
+    pub fn unlock_in_background(self: &Arc<Self>) {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            if let Err(e) = state.load_credentials().await {
+                tracing::error!(error = format!("{e:#}"), "YubiKey unlock failed");
+            }
+        });
+    }
+}
+
+/// Looks for the YubiKey every few seconds: gone means locked, back means one
+/// unlock attempt (a PIN dialog and a blinking YubiKey for whoever just
+/// plugged it in). A missed attempt is not repeated until it is pulled out
+/// again, or unlocked from the menu bar or with SIGHUP.
+pub fn spawn_yubikey_watcher(state: Arc<AppState>) {
+    let Some(key_id) = state.lock.as_ref().map(|l| l.key_id.clone()) else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(yubikey::WATCH_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let id = key_id.clone();
+            let present = tokio::task::spawn_blocking(move || yubikey::is_present(&id))
+                .await
+                .unwrap_or(false);
+            let Some(lock) = &state.lock else { return };
+            match lock.observe(present) {
+                yubikey::Action::Lock => state.lock_now("YubiKey removed").await,
+                yubikey::Action::Unlock => state.unlock_in_background(),
+                yubikey::Action::None => {}
+            }
+        }
+    });
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
@@ -136,6 +260,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/files", get(list_files))
         .route("/files/{*name}", get(take_file))
         .fallback(proxy)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            refuse_while_locked,
+        ))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             refuse_while_paused,
@@ -215,6 +343,30 @@ async fn refuse_while_paused(
     audit("deny-paused", &target, req.method(), path, status, Instant::now());
     state.control.record(&target, "deny-paused");
     text(status, "this proxy is paused; nothing is forwarded until it is resumed")
+}
+
+/// Same shape as the pause: with a YubiKey configured, nothing is forwarded
+/// and nothing leaves the file drop unless the credentials are open, which
+/// they only are while the YubiKey is plugged in.
+async fn refuse_while_locked(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    let locked = state.lock.as_ref().is_some_and(|l| !l.is_unlocked());
+    if !locked || matches!(path, "/" | "/healthz" | "/providers") {
+        return next.run(req).await;
+    }
+
+    let (target, _) = split_path(path);
+    let status = StatusCode::SERVICE_UNAVAILABLE;
+    audit("deny-locked", &target, req.method(), path, status, Instant::now());
+    state.control.record(&target, "deny-locked");
+    text(
+        status,
+        "this proxy is locked until its YubiKey is plugged in and touched; nothing is forwarded meanwhile",
+    )
 }
 
 async fn healthz() -> &'static str {
@@ -832,6 +984,8 @@ mod tests {
                 .chain(files.is_some().then_some("files")),
         );
 
+        let config_lock = config.yubikey.as_ref().map(|y| Lock::new(y.key_id.clone()));
+
         Arc::new(AppState {
             config,
             client: reqwest::Client::builder()
@@ -844,6 +998,8 @@ mod tests {
             creds: RwLock::new(creds),
             files,
             control,
+            lock: config_lock,
+            reload_gate: Mutex::new(()),
         })
     }
 
@@ -1177,6 +1333,47 @@ mod tests {
         // Past every check and on to the dead upstream, so it was let through.
         let (status, _) = send(&app, "/pixellab/v1/anything", Some("pixellab")).await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_locked_yubikey_gate_stops_everything_but_discovery() {
+        let dir = temp_dir("locked");
+        std::fs::write(dir.join("keep.txt"), b"still here").unwrap();
+        let state = state_from(&format!(
+            "bind = \"127.0.0.1:9999\"\n\
+             [[providers]]\nname = \"pixellab\"\nbase_url = \"http://127.0.0.1:1\"\nheader = \"Authorization\"\n\
+             [files]\ndir = {:?}\n\
+             [yubikey]\nkey_id = \"{}\"\n",
+            dir.display().to_string(),
+            "ab".repeat(20)
+        ));
+        let app = router(Arc::clone(&state));
+        let lock = state.lock.as_ref().expect("the config has a [yubikey] section");
+
+        // Starts locked: nothing has been opened on the YubiKey yet.
+        let locked = |app: Router| async move {
+            for path in ["/pixellab/v1/anything", "/files", "/files/keep.txt"] {
+                let (status, body) = send(&app, path, Some("pixellab")).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path} while locked");
+                assert!(String::from_utf8_lossy(&body).contains("YubiKey"));
+            }
+            for path in ["/", "/providers", "/healthz"] {
+                assert_eq!(send(&app, path, None).await.0, StatusCode::OK, "{path} while locked");
+            }
+        };
+        locked(app.clone()).await;
+        assert!(dir.join("keep.txt").exists(), "a locked fetch must not consume");
+
+        lock.unlocked();
+        let (status, _) = send(&app, "/pixellab/v1/anything", Some("pixellab")).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "let through to the dead upstream");
+
+        // Pulled out: the credentials go, not just the switch.
+        state.lock_now("YubiKey removed").await;
+        assert!(state.creds.read().await.is_empty());
+        locked(app.clone()).await;
 
         let _ = std::fs::remove_dir_all(&dir);
     }
