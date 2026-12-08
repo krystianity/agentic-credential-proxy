@@ -193,13 +193,22 @@ items are useless: re-issue the API keys.
 
 ## Setup
 
-One keychain item per provider, named after it. No `-A`, so only this binary
-gets access, after one approval prompt. Keep `-w` last with no value, so
-`security` prompts for the key and it stays out of your shell history and `ps`:
+One keychain item per provider, named after it. `-T ""` trusts no program with
+it, so the proxy's first read raises a prompt, and "Always Allow" adds only the
+proxy. Without it, macOS trusts the program that created the item,
+`/usr/bin/security`, and anything running as you can read the key through
+`security find-generic-password -w` without a prompt. Keep `-w` last with no
+value, so `security` prompts for the key and it stays out of your shell history
+and `ps`:
 
 ```sh
-security add-generic-password -s agentic-credential-proxy -a elevenlabs -U -w
+security add-generic-password -s agentic-credential-proxy -a elevenlabs -T "" -U -w
 ```
+
+`-T` only counts when the item is created; `-U` on an existing item keeps its
+access list. An item made without `-T ""` has to be deleted
+(`security delete-generic-password -s agentic-credential-proxy -a <name>`) and
+added again.
 
 Config lives at `~/.config/agentic-credential-proxy/config.toml`:
 
@@ -271,8 +280,8 @@ keys is fine. This uses slot 9d; SSH over PIV usually uses 9a.
 5. `./start.sh --check`, then `./start.sh`. Every start asks for a touch, and
    for the PIN once per plug-in.
 
-To go back, remove `[yubikey]`, rebuild, and store the plain keys again with
-`security add-generic-password`.
+To go back, remove `[yubikey]`, rebuild, delete the sealed items, and add the
+plain keys again with `security add-generic-password ... -T "" -U -w`.
 
 ### Adding a provider
 
@@ -327,11 +336,13 @@ in a credential of their own. Responses are never decompressed.
 
 ## Operating it
 
-**Rotate a key:** `security add-generic-password -s agentic-credential-proxy -a <name> -U -w`
+**Rotate a key:** `security add-generic-password -s agentic-credential-proxy -a <name> -T "" -U -w`
 (prompts for the new key), run `--check` and approve
 the prompt, then `kill -HUP` the proxy to reload keys without a restart. Config
 changes need `./start.sh --rebuild`. With a YubiKey, use `./start.sh seal
-<provider>` instead, then `kill -HUP` and touch the YubiKey.
+<provider>` instead, then `kill -HUP` and touch the YubiKey. A reload while
+unlocked only opens items whose sealed value changed, so with nothing rotated
+the YubiKey does not blink.
 
 **Audit log**, one line per request on stderr (header values are never logged,
 and secrets print as `<redacted>`):

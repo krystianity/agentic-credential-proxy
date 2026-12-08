@@ -57,6 +57,42 @@ pub struct AppState {
     /// One credential load at a time, so a SIGHUP, the watcher and the menu
     /// bar cannot each start a decrypt and make the YubiKey blink three times.
     reload_gate: Mutex<()>,
+    /// Provider name -> the sealed keychain value its entry in `creds` was
+    /// opened from. A reload only goes to the YubiKey for values that changed,
+    /// so a SIGHUP with nothing rotated never makes it blink -- a blink you did
+    /// not cause should stay unusual enough to make you wonder. Changed only
+    /// under the `creds` write lock.
+    opened_from: std::sync::Mutex<HashMap<String, String>>,
+}
+
+/// One load's worth of credentials, and for a sealed one what it was opened from.
+struct Loaded {
+    creds: HashMap<String, Secret>,
+    opened_from: HashMap<String, String>,
+    /// How many of them needed the YubiKey this time.
+    opened: usize,
+}
+
+/// A keychain value as read: provider name, keychain account, value.
+type ReadItem = (String, String, Secret);
+
+/// Splits freshly read keychain values into those whose sealed value is the
+/// one already opened -- reused as is -- and those that need the YubiKey.
+fn split_reload(
+    read: Vec<ReadItem>,
+    previous: &HashMap<String, (String, Secret)>,
+) -> (HashMap<String, Secret>, Vec<ReadItem>) {
+    let mut reused = HashMap::new();
+    let mut to_open = Vec::new();
+    for (name, account, sealed) in read {
+        match previous.get(&name) {
+            Some((was, secret)) if was == sealed.expose() => {
+                reused.insert(name, secret.clone());
+            }
+            _ => to_open.push((name, account, sealed)),
+        }
+    }
+    (reused, to_open)
 }
 
 impl AppState {
@@ -115,6 +151,7 @@ impl AppState {
             control,
             lock,
             reload_gate: Mutex::new(()),
+            opened_from: std::sync::Mutex::new(HashMap::new()),
         });
         state.load_credentials().await?;
         Ok(state)
@@ -134,8 +171,8 @@ impl AppState {
             lock.begin_unlock();
         }
 
-        let next = match self.read_credentials().await {
-            Ok(next) => next,
+        let loaded = match self.read_credentials().await {
+            Ok(loaded) => loaded,
             Err(e) => {
                 if let Some(lock) = &self.lock {
                     lock.unlock_failed(&e);
@@ -151,14 +188,19 @@ impl AppState {
             if lock.state() == LockState::Locked {
                 bail!("the YubiKey was removed while the credentials were being opened");
             }
+            if lock.is_unlocked() {
+                tracing::info!(opened = loaded.opened, "reloaded credentials; only changed ones were opened on the YubiKey");
+            } else {
+                tracing::warn!(target: "audit", decision = "unlocked", "credentials opened on the YubiKey");
+            }
             lock.unlocked();
-            tracing::warn!(target: "audit", decision = "unlocked", "credentials opened on the YubiKey");
         }
-        *creds = next;
+        *creds = loaded.creds;
+        *self.opened_from.lock().unwrap_or_else(|e| e.into_inner()) = loaded.opened_from;
         Ok(())
     }
 
-    async fn read_credentials(&self) -> Result<HashMap<String, Secret>> {
+    async fn read_credentials(&self) -> Result<Loaded> {
         let service = &self.config.keychain_service;
         let mut read = Vec::new();
 
@@ -182,13 +224,42 @@ impl AppState {
         }
 
         let Some(lock) = &self.lock else {
-            return Ok(read.into_iter().map(|(name, _, secret)| (name, secret)).collect());
+            return Ok(Loaded {
+                creds: read.into_iter().map(|(name, _, secret)| (name, secret)).collect(),
+                opened_from: HashMap::new(),
+                opened: 0,
+            });
         };
-        tracing::warn!("opening the credentials on the YubiKey: enter its PIN if asked, then touch it");
+
+        let opened_from: HashMap<String, String> = read
+            .iter()
+            .map(|(name, _, sealed)| (name.clone(), sealed.expose().to_string()))
+            .collect();
+        // Only what is open right now can be reused; from locked, all of it
+        // goes to the YubiKey.
+        let previous: HashMap<String, (String, Secret)> = if lock.is_unlocked() {
+            let creds = self.creds.read().await;
+            let was = self.opened_from.lock().unwrap_or_else(|e| e.into_inner());
+            was.iter()
+                .filter_map(|(name, sealed)| {
+                    creds.get(name).map(|s| (name.clone(), (sealed.clone(), s.clone())))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        let (mut creds, to_open) = split_reload(read, &previous);
+        let opened = to_open.len();
+        if opened == 0 {
+            return Ok(Loaded { creds, opened_from, opened });
+        }
+
+        tracing::warn!(count = opened, "opening credentials on the YubiKey: enter its PIN if asked, then touch it");
         let key_id = lock.key_id.clone();
-        tokio::task::spawn_blocking(move || -> Result<_> {
+        let fresh = tokio::task::spawn_blocking(move || -> Result<Vec<_>> {
             let key = yubikey::find_key(&key_id)?;
-            read.into_iter()
+            to_open
+                .into_iter()
                 .map(|(name, account, sealed)| {
                     let secret = yubikey::unseal(&key, &account, sealed.expose())
                         .with_context(|| format!("opening the credential for provider {name:?}"))?;
@@ -197,7 +268,9 @@ impl AppState {
                 .collect()
         })
         .await
-        .context("YubiKey task failed")?
+        .context("YubiKey task failed")??;
+        creds.extend(fresh);
+        Ok(Loaded { creds, opened_from, opened })
     }
 
     /// Drops every opened credential and stops forwarding until the YubiKey
@@ -206,6 +279,7 @@ impl AppState {
         let Some(lock) = &self.lock else { return };
         let mut creds = self.creds.write().await;
         creds.clear();
+        self.opened_from.lock().unwrap_or_else(|e| e.into_inner()).clear();
         lock.locked(reason);
         tracing::warn!(target: "audit", decision = "locked", reason, "credentials dropped");
     }
@@ -1000,6 +1074,7 @@ mod tests {
             control,
             lock: config_lock,
             reload_gate: Mutex::new(()),
+            opened_from: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -1335,6 +1410,28 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_GATEWAY);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reload_only_opens_what_changed() {
+        let item = |name: &str, sealed: &str| (name.to_string(), name.to_string(), Secret::new(sealed.to_string()));
+        let mut previous = HashMap::new();
+        previous.insert("a".to_string(), ("acp-sealed:v1:aa".to_string(), Secret::new("key-a".to_string())));
+        previous.insert("b".to_string(), ("acp-sealed:v1:bb".to_string(), Secret::new("key-b".to_string())));
+
+        let read = vec![
+            item("a", "acp-sealed:v1:aa"),
+            item("b", "acp-sealed:v1:b2"),
+            item("c", "acp-sealed:v1:cc"),
+        ];
+        let (reused, to_open) = split_reload(read, &previous);
+        assert_eq!(reused.len(), 1);
+        assert_eq!(reused["a"].expose(), "key-a");
+        let names: Vec<_> = to_open.iter().map(|(n, _, _)| n.as_str()).collect();
+        assert_eq!(names, ["b", "c"], "rotated and new ones need the YubiKey");
+
+        let (reused, to_open) = split_reload(vec![item("a", "acp-sealed:v1:aa")], &HashMap::new());
+        assert!(reused.is_empty() && to_open.len() == 1, "nothing open: everything goes to the YubiKey");
     }
 
     #[tokio::test]
