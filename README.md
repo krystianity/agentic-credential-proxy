@@ -13,7 +13,7 @@ this Mac, and a [menu bar app](#the-menu-bar) shows counters and can pause it al
 
 > **Tip:** open this repo in [Claude Code](https://claude.com/claude-code) and ask
 > it to set the proxy up for you. It can walk you through the config, keychain
-> items and Tailscale ACL. Paste API keys into the `security` command yourself,
+> items and Tailscale ACL. Paste API keys at the `security` prompt yourself,
 > though, not into the chat, and [verify the setup](#verifying-the-setup-paranoid)
 > afterwards.
 
@@ -166,10 +166,11 @@ Without it, a default-open tailnet lets *every* device you own reach the proxy.
 ## Setup
 
 One keychain item per provider, named after it. No `-A`, so only this binary
-gets access, after one approval prompt:
+gets access, after one approval prompt. Keep `-w` last with no value, so
+`security` prompts for the key and it stays out of your shell history and `ps`:
 
 ```sh
-security add-generic-password -s agentic-credential-proxy -a elevenlabs -w "<api key>" -U
+security add-generic-password -s agentic-credential-proxy -a elevenlabs -U -w
 ```
 
 Config lives at `~/.config/agentic-credential-proxy/config.toml`:
@@ -259,7 +260,8 @@ in a credential of their own. Responses are never decompressed.
 
 ## Operating it
 
-**Rotate a key:** `security add-generic-password ... -U`, run `--check` and approve
+**Rotate a key:** `security add-generic-password -s agentic-credential-proxy -a <name> -U -w`
+(prompts for the new key), run `--check` and approve
 the prompt, then `kill -HUP` the proxy to reload keys without a restart. Config
 changes need `./start.sh --rebuild`.
 
